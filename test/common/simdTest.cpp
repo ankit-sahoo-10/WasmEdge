@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -210,7 +211,9 @@ template <class T> WasmEdge::FloatBits<T> signalingNaNBits() {
 // The values end with a signaling NaN.
 template <class T> std::vector<T> roundingValues() {
   using L = std::numeric_limits<T>;
-  const T Magic = static_cast<T>(1ULL << (L::digits - 1));
+  using Bits = WasmEdge::FloatBits<T>;
+  // Magnitudes from FirstAllIntegral up have no fraction bits.
+  const T FirstAllIntegral = static_cast<T>(1ULL << (L::digits - 1));
   const T BelowHalf = std::nextafter(T(0.5), T(0));
   std::vector<T> V{
       T(0),           T(-0.0),         T(0.5),           T(-0.5),
@@ -220,15 +223,43 @@ template <class T> std::vector<T> roundingValues() {
       L::max(),       L::lowest(),     L::infinity(),    -L::infinity(),
       L::quiet_NaN(), -L::quiet_NaN(), T(0.001),         T(-0.001),
       T(1e-30),       T(1e30)};
-  for (const T B : {Magic, -Magic, Magic / 2, -Magic / 2}) {
+  for (const T B : {FirstAllIntegral, -FirstAllIntegral, FirstAllIntegral / 2,
+                    -FirstAllIntegral / 2}) {
     V.insert(V.end(), {B - T(1), B - T(0.5), B, B + T(0.5), B + T(1),
                        std::nextafter(B, T(0))});
   }
-  // The thresholds and ties and their neighbors, in both lane orders.
-  for (const T B : {T(0.5), T(1), T(1.5), T(2.5), Magic}) {
-    const T Below = std::nextafter(B, T(0));
-    const T Above = std::nextafter(B, 2 * B);
-    V.insert(V.end(), {Below, Above, Above, Below, B, Below, Above, B});
+  // The thresholds and ties of each sign with both neighbors. In two double
+  // lanes, each pair of neighbors appears in both lane orders.
+  for (const T B : {T(0.5), T(1), T(1.5), T(2.5), FirstAllIntegral}) {
+    for (const T S : {B, -B}) {
+      const T Smaller = std::nextafter(S, T(0));
+      const T Larger = std::nextafter(S, 2 * S);
+      V.insert(V.end(),
+               {Smaller, Larger, Larger, Smaller, S, Smaller, Larger, S});
+    }
+  }
+  // Two double lanes with different exponents need different shifts.
+  const T NearIntegral = std::nextafter(FirstAllIntegral, T(0));
+  V.insert(V.end(), {T(1.75), NearIntegral, NearIntegral, T(1.75)});
+  // Fixed-seed bit patterns cover both 32-bit halves of a double. Every other
+  // pattern gets an exponent near the range that has fraction bits.
+  constexpr int MantissaBits = L::digits - 1;
+  constexpr Bits Bias = L::max_exponent - 1;
+  constexpr Bits ExponentMask = (2 * Bias + 1) << MantissaBits;
+  // Reserve room for the raw patterns and the signaling NaN, because vector
+  // growth copies the values as floats.
+  constexpr int PatternCount = 64;
+  V.reserve(V.size() + PatternCount + 1);
+  std::mt19937_64 Random(1);
+  for (int I = 0; I < PatternCount; ++I) {
+    auto Pattern = static_cast<Bits>(Random());
+    if (I % 2 == 1) {
+      const auto Exponent =
+          static_cast<Bits>(Bias - 2 + Random() % (MantissaBits + 4));
+      Pattern = (Pattern & ~ExponentMask) | (Exponent << MantissaBits);
+    }
+    V.emplace_back();
+    std::memcpy(&V.back(), &Pattern, sizeof(T));
   }
   // An x87 copy quiets a signaling NaN, so write it from its bits, last.
   const auto Signaling = signalingNaNBits<T>();
@@ -428,6 +459,43 @@ template <class F> constexpr bool usesSse2RoundingFallback() {
 #endif
   } else {
     return false;
+  }
+}
+
+// The SSE2 rounding keeps the sign and payload of a NaN and sets its quiet bit.
+// The payloads use both 32-bit words of a double, and NaN lanes share each
+// vector with finite lanes in both orders.
+template <class F, class T> void checkFallbackNaNBits() {
+  using Bits = WasmEdge::FloatBits<T>;
+  const Bits Sign = Bits{1} << (sizeof(T) * 8 - 1);
+  const Bits Quiet = WasmEdge::QuietBit<T>;
+  const Bits Infinity = bitsOf(std::numeric_limits<T>::infinity());
+  const Bits Signaling = signalingNaNBits<T>() | Bits{4};
+  const Bits Wide = Signaling | (Quiet >> 1);
+  const std::array<Bits, 8> Patterns{Signaling,
+                                     Signaling ^ Sign ^ Bits{1},
+                                     Signaling | Quiet | Sign,
+                                     Infinity | Quiet,
+                                     Wide,
+                                     bitsOf(T(1.5)),
+                                     bitsOf(T(-2.5)),
+                                     Wide | Quiet | Sign};
+  std::array<T, 8> Values;
+  std::memcpy(Values.data(), Patterns.data(), sizeof(Values));
+  for (const auto &Op : roundOps<F, T>()) {
+    forEachBatch<F, T>(Values, [&](const Lanes<F, T> &In, const V16<F, T> &X) {
+      const auto Out = toLanes<F, T>(Op.Vector(X));
+      for (std::size_t I = 0; I < In.size(); ++I) {
+        Bits Input;
+        Bits Got;
+        std::memcpy(&Input, &In[I], sizeof(T));
+        std::memcpy(&Got, &Out[I], sizeof(T));
+        const Bits Want = (Input & ~Sign) > Infinity ? Input | Quiet
+                                                     : bitsOf(Op.Scalar(In[I]));
+        EXPECT_EQ(Got, Want) << Op.Name << " of 0x" << std::hex << Input
+                             << " in lane " << std::dec << I;
+      }
+    });
   }
 }
 
@@ -853,6 +921,17 @@ TYPED_TEST(SimdTest, RoundingMatchesScalar) {
 }
 
 #if defined(_M_X64) || defined(__SSE2__)
+// Other backends round NaNs with an instruction or a library call, so only the
+// SSE2 code has its own guarantee for the NaN bits.
+TYPED_TEST(SimdTest, Sse2RoundingKeepsNaNBits) {
+  if constexpr (!usesSse2RoundingFallback<TypeParam>()) {
+    GTEST_SKIP() << "only the x86 rounding without SSE4.1 is checked";
+  } else {
+    ASSERT_NO_FATAL_FAILURE((checkFallbackNaNBits<TypeParam, float>()));
+    checkFallbackNaNBits<TypeParam, double>();
+  }
+}
+
 TYPED_TEST(SimdTest, RoundingIgnoresRoundingMode) {
   if constexpr (constexpr const char *Reason =
                     environmentSkipReason<TypeParam>();
