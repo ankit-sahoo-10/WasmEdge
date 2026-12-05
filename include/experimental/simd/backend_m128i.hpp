@@ -333,6 +333,17 @@ template <class T, simd_size_type N> struct simd_backend<T, m128i_abi<N>> {
     }
   }
 
+  // Whether A < B for nonnegative lanes A and thresholds B with a zero low
+  // 32-bit word in each double lane. The signed upper words then decide.
+  static mask_storage below_threshold(const storage_type &A,
+                                      const storage_type &B) noexcept {
+    if constexpr (is_float) {
+      return signed_backend::lt(A, B);
+    } else {
+      return _mm_shuffle_epi32(_mm_cmplt_epi32(A, B), _MM_SHUFFLE(3, 3, 1, 1));
+    }
+  }
+
   template <std::float_round_style R>
   static storage_type round(const storage_type &A) noexcept {
     static_assert(supports_round<R> && std::numeric_limits<T>::is_iec559,
@@ -400,8 +411,8 @@ template <class T, simd_size_type N> struct simd_backend<T, m128i_abi<N>> {
 
     const storage_type IntegralBits =
         Splat((exponent_bias + mantissa_bits) << mantissa_bits);
-    return select(less_nonnegative(Abs, OneBits), Small,
-                  select(less_nonnegative(Abs, IntegralBits), Middle, Large));
+    return select(below_threshold(Abs, OneBits), Small,
+                  select(below_threshold(Abs, IntegralBits), Middle, Large));
   }
 #endif
   static storage_type ceil(const storage_type &A) noexcept {
