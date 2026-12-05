@@ -372,20 +372,23 @@ template <class T, simd_size_type N> struct simd_backend<T, m128i_abi<N>> {
     const storage_type Truncated = _mm_andnot_si128(FractionMask, A);
     [[maybe_unused]] const storage_type HasFraction =
         less_nonnegative(Zero, Fraction);
-    storage_type Up = Zero;
+    [[maybe_unused]] const auto AddUnit = [&](const storage_type &Up) {
+      return signed_backend::add(Truncated, bit_and(Up, Unit));
+    };
+    storage_type Middle = Truncated;
     if constexpr (R == std::round_toward_infinity) {
-      Up = bit_and(HasFraction, Positive);
+      Middle = AddUnit(bit_and(HasFraction, Positive));
     } else if constexpr (R == std::round_toward_neg_infinity) {
-      Up = _mm_andnot_si128(Positive, HasFraction);
+      Middle = AddUnit(_mm_andnot_si128(Positive, HasFraction));
     } else if constexpr (R == std::round_to_nearest) {
+      // Truncation keeps the bit of Unit, so Abs gives its parity.
       const storage_type Half = unsigned_backend::shr(Unit, 1);
       const storage_type Odd =
-          bit_not(signed_backend::eq(bit_and(Truncated, Unit), Zero));
-      Up = bit_or(less_nonnegative(Half, Fraction),
-                  bit_and(signed_backend::eq(Fraction, Half), Odd));
+          bit_not(signed_backend::eq(bit_and(Abs, Unit), Zero));
+      Middle =
+          AddUnit(bit_or(less_nonnegative(Half, Fraction),
+                         bit_and(signed_backend::eq(Fraction, Half), Odd)));
     }
-    const storage_type Middle =
-        signed_backend::add(Truncated, bit_and(Up, Unit));
 
     // |A| >= 2^mantissa_bits is already integral, infinite or NaN. A NaN gets
     // its quiet bit set.
